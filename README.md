@@ -1,9 +1,13 @@
 # LinePulse: Production Planner for an EV Assembly Plant
 
+[![tests](https://github.com/Nikhil-09786/linepulse-production-planner/actions/workflows/tests.yml/badge.svg)](https://github.com/Nikhil-09786/linepulse-production-planner/actions/workflows/tests.yml)
+![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![Streamlit](https://img.shields.io/badge/app-Streamlit-ff4b4b) ![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
 Shift-level production planning and line analytics for a (simulated) electric two-wheeler plant with
-two vehicle assembly lines and one battery-pack line. It covers OEE tracking, bottleneck detection
-and line balancing, MRP-based shortage alerts, ML downtime prediction, and an optimiser that builds
-the shift schedule.
+two vehicle assembly lines and one battery-pack line. It covers OEE and yield tracking, bottleneck
+detection, line balancing and mixed-model sequencing, CRP, MRP-based shortage alerts, an inventory-policy
+what-if, ML downtime prediction, and an optimiser that builds the shift schedule. A **Google Apps Script**
+version of the shortage detector runs straight in Google Sheets.
 
 ![Shift handover](docs/screenshots/01_shift_handover.png)
 
@@ -26,9 +30,11 @@ most likely to fail, and proposes a feasible schedule.
 |---|---|---|
 | **Shift handover** | Yesterday's output vs. plan, plant OEE, next-shift forecast, maintenance watchlist, material alerts | *"What does the next shift need to know?"* |
 | **Plan vs. actual** | Hour-by-hour cumulative tracking, stoppage timeline, attainment heatmap | *"Where did we fall behind in this shift, and why?"* |
-| **Line balancing** | Station time vs. takt, bottleneck, line efficiency, **exact rebalancing** with dynamic programming, fewest stations at takt | *"Which station limits the line, and which tasks should move?"* |
-| **OEE & losses** | A × P × Q, OEE loss waterfall, downtime Pareto by reason and station, MTBF / MTTR | *"What is the biggest loss to attack first?"* |
+| **Line balancing** | Station time vs. takt, bottleneck, line efficiency, **exact rebalancing** with dynamic programming, fewest stations at takt, **heijunka** mixed-model sequence for VL2 | *"Which station limits the line, which tasks should move, and in what order should models run?"* |
+| **OEE & losses** | A × P × Q, OEE loss waterfall, downtime Pareto by reason and station, MTBF / MTTR, **FPY and rolled throughput yield** | *"What is the biggest loss to attack first?"* |
+| **Capacity (CRP) & WIP** | Load vs. capacity per line per day for the coming MPS, overload minutes and units at risk; Little's Law flow time and battery-pack buffer | *"Is the plan loadable? Where do I need overtime or rebalancing?"* |
 | **Materials & MRP** | Multi-level BOM explosion of the MPS, projected on-hand, RED/AMBER/GREEN shortage alerts, planned orders, safety stock and ROP from **observed** supplier lead times | *"Which part runs out next, and what do I order or expedite today?"* |
+| **Inventory policy what-if** | Re-simulates 90 days under 4 re-order policies (same breakdowns and supplier delays) and compares stock-out losses, inventory and net ₹ benefit | *"Is a higher safety stock worth the working capital?"* |
 | **Predictive maintenance & forecast** | Gradient-boosting model ranking stations by breakdown risk for the next shift; next-shift output forecast; both back-tested against a baseline | *"Where should maintenance go before shift start? How many units will we really make?"* |
 | **Shift scheduler** | Mixed-integer program (SciPy/HiGHS) that sets units per model, line and shift, plus battery packs on BL1, within capacity, demand and material limits, and explains what is binding | *"What is the best feasible plan for the next 3 days?"* |
 | **Shift report** | One-click Excel pack: summary, hourly tracking, downtime log, material alerts, maintenance watchlist | *"Send the handover report."* |
@@ -37,13 +43,17 @@ most likely to fail, and proposes a feasible schedule.
 
 - **Line balancing:** on VL1 (P-Series), moving 2 tasks (*Pack ID pairing* to ST06, *Cloud registration* to ST12) cuts the
   bottleneck from **188 s to 173 s**. Line efficiency rises from 82.4% to 89.5%, which is about **12 extra scooters per shift**.
-- **Scheduler:** at last-30-day availability (VL1 89%, VL2 85%), the optimiser can schedule only 1,002 of 1,156 P-Series
-  units demanded over the next 3 days, because VL1 and VL2 are capacity-bound. With the rebalanced cycle times the gap
-  drops from **154 to 36 units**.
-- **Output forecast:** next-shift good units with **MAE ≈ 7 units/shift vs. ≈ 13** for the baseline (plan × recent
-  attainment). The main gain comes from the start-of-day material-cover feature, which spots stock-out shifts in advance.
-- **Breakdown risk:** ROC-AUC **0.68 vs. 0.51** for the "recently bad stations stay bad" baseline. Breakdowns are
-  noisy by nature, so the realistic use is a ranked watchlist, not a yes/no alarm.
+- **CRP:** at recent availability the coming MPS loads VL1 and VL2 to **103-108% of capacity every day**. The plan is not
+  feasible as written.
+- **Scheduler:** over the next 3 days the optimiser can schedule only 1,091 of 1,156 P-Series units. With the rebalanced
+  cycle times **the full 1,156 fit**.
+- **Heijunka:** on VL2, running P and F in batches lets the ST05 bottleneck fall about 8 min behind takt. A levelled
+  F-P-F-P-F-F... sequence keeps the backlog under 10 s.
+- **Inventory policy:** averaged over 5 runs with identical disruptions, the data-driven 95% safety-stock rule cuts units lost
+  to stock-outs from **~1,600 to ~860 per 90 days**. The cost is about ₹8 cr of extra average inventory, and the app works out whether that pays.
+- **Output forecast:** next-shift good units with MAE ≈ 4.6 units/shift vs. 5.3 for the baseline (plan × recent attainment).
+- **Breakdown risk:** ROC-AUC **0.66 vs. 0.56** for the baseline. Its daily top-5 watchlist catches 30% of breakdowns, against
+  19% for the baseline and ≈14% for a random pick. Breakdowns are noisy by nature, so the realistic use is a ranked watchlist, not a yes/no alarm.
 
 ## Key formulas
 
@@ -59,6 +69,11 @@ most likely to fail, and proposes a feasible schedule.
 | Safety stock | z · √(LT · σ_d² + d² · σ_LT²) |
 | Re-order point | d · LT + SS |
 | MRP projection | OH(t) = OH(t−1) + scheduled receipts(t) − gross requirement(t) |
+| CRP load | Σ planned qty × cycle time ÷ (shifts × planned minutes × availability) |
+| Rolled throughput yield | Π station yields |
+| Little's Law | WIP = throughput × flow time |
+
+📘 **[docs/CONCEPTS.md](docs/CONCEPTS.md)** works through every formula with numbers taken from the app.
 
 ## How it works
 
@@ -71,9 +86,13 @@ src/
 ├── mrp.py             BOM explosion, projected inventory, SS/ROP, planned orders, alerts
 ├── ml_models.py       breakdown-risk classifier + shift-output forecaster (time-based back-test)
 ├── scheduler.py       MILP shift scheduler (scipy.optimize.milp / HiGHS)
-└── report.py          Excel shift report
+├── whatif.py          re-order policy comparison on identical random disruptions
+├── report.py          Excel shift report
+└── export_sheets.py   writes Google-Sheets templates for the Apps Script tool
+apps_script/           Google Apps Script shortage detector + sheet templates
 app.py                 Streamlit dashboard
-tests/                 pytest sanity tests (formulas + data consistency + solver)
+tests/                 pytest (formulas, data consistency, solver) + Node tests for the Apps Script logic
+.github/workflows/     CI: runs both test suites on every push
 ```
 
 **The simulated plant**
@@ -99,8 +118,17 @@ Optional:
 
 ```bash
 python -m src.simulate     # write all generated tables to data/*.csv
-pytest -q                  # run the tests
+python -m src.export_sheets   # regenerate the Google-Sheets templates
+pytest -q                  # Python tests
+node --test tests/apps_script.test.js   # Apps Script logic tests
 ```
+
+## Google Sheets version (Apps Script)
+
+Not every planner works in Python. [`apps_script/`](apps_script) contains `ShortageDetector.gs`, which adds a
+**LinePulse** menu to any Google Sheet. It explodes the MPS through the BOM, projects stock day by day, writes a colour-coded
+`Shortages` tab, and can **e-mail RED/AMBER parts every morning at 6 AM** through a time-driven trigger. Ready-made template
+tabs are included, and the setup takes about 5 minutes ([instructions](apps_script/README.md)).
 
 ## Assumptions & limitations
 
@@ -119,11 +147,11 @@ pytest -q                  # run the tests
 | ![Plan vs actual](docs/screenshots/02_plan_vs_actual.png) | ![Line balancing](docs/screenshots/03_line_balancing.png) |
 | ![OEE & losses](docs/screenshots/04_oee_losses.png) | ![Materials & MRP](docs/screenshots/05_materials_mrp.png) |
 | ![Predictive](docs/screenshots/06_predictive.png) | ![Scheduler](docs/screenshots/07_scheduler.png) |
+| ![CRP & WIP](docs/screenshots/08_crp_wip.png) | ![Inventory policy what-if](docs/screenshots/09_policy_whatif.png) |
 
 ## Future work
 
 - Read live shift confirmations and stock from SAP PP/MM instead of the simulator
-- Add changeover-aware sequencing for the mixed-model line
 - Model station buffers and starving/blocking with discrete-event simulation
 - Use real maintenance logs (failure codes) for the breakdown model
 

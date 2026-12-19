@@ -72,3 +72,38 @@ def test_scheduler_respects_capacity(data):
     assert res["ok"]
     assert (res["utilisation"]["utilisation"] <= 1.0001).all()
     assert (res["fulfilment"]["scheduled"] <= res["fulfilment"]["demand"] + 1e-6).all()
+
+
+def test_heijunka_is_level_and_complete():
+    counts = {"P-Series": 60, "F-Series": 90}
+    seq = LB.heijunka_sequence(counts)
+    assert seq.count("P-Series") == 60 and seq.count("F-Series") == 90
+    assert LB.max_deviation(seq, counts) < 1          # never more than one unit off the ideal mix
+    assert LB.max_deviation(LB.batch_sequence(counts), counts) > 30
+
+
+def test_levelling_reduces_bottleneck_backlog():
+    counts = {"P-Series": 60, "F-Series": 90}
+    ut = {"P-Series": 188, "F-Series": 165}
+    batch = LB.sequence_load(LB.batch_sequence(counts), ut, 180)["backlog_s"].max()
+    level = LB.sequence_load(LB.heijunka_sequence(counts), ut, 180)["backlog_s"].max()
+    assert level < batch
+
+
+def test_littles_law():
+    assert M.littles_law_wip(20, 45) == pytest.approx(15)
+
+
+def test_crp_and_yield(data):
+    ct = {(ln, m): max(C.station_ct(ln, m).values()) for ln, s in C.LINES.items() for m in s.models}
+    load = M.crp(data["mps"], data["meta"]["today"].iloc[0], ct, {ln: 0.9 for ln in C.LINES})
+    assert (load["capacity_min"] > 0).all() and (load["load_min"] >= 0).all()
+    rty = M.rty_by_line(data["station_shift"])
+    assert ((rty["rty"] > 0.9) & (rty["rty"] <= 1)).all()
+
+
+def test_policy_runs_share_random_events():
+    from src.simulate import generate as g
+    a, b = g(5, "naive"), g(5, "data_driven")
+    bd = lambda d: d["downtime_events"].query("reason == 'Breakdown'")[["line", "date", "shift", "station", "start_min"]]
+    pd.testing.assert_frame_equal(bd(a).reset_index(drop=True), bd(b).reset_index(drop=True))

@@ -1,0 +1,24 @@
+part,description,on_hand,safety_stock,lead_time_days,order_qty
+FORK-01,Telescopic front fork,875.0,606.0,6.1,2000
+SHOCK-R,Rear mono-shock,875.0,711.0,6.3,2000
+HARN-01,Main wiring harness,2295.0,438.0,5.2,2000
+BUSBAR-KIT,Nickel busbar kit,2497.0,623.0,7.1,3000
+MOTOR-P,PMSM motor 7 kW,1736.0,579.0,8.2,2400
+ENCL-F,Pack enclosure (F),984.0,238.0,9.1,1000
+BRAKE-P,Disc brake kit (front+rear),2136.0,414.0,7.2,1600
+MOTOR-F,PMSM motor 4 kW,1099.0,396.0,8.6,1200
+BP-F,Battery pack (F) - built on BL1,156.0,0.0,1.0,0
+BP-P,Battery pack (P) - built on BL1,341.0,0.0,1.0,0
+ENCL-P,Pack enclosure (P),673.0,492.0,9.1,2000
+FRAME-01,Steel/aluminium frame,1115.0,512.0,4.3,1800
+PANEL-SET,Body panel set,1115.0,451.0,4.2,1800
+BRAKE-F,Disc/drum brake kit,519.0,184.0,7.5,800
+WHEEL-SET,Alloy wheel + tyre set (2),1695.0,1037.0,5.4,1800
+DISP-TFT,7-inch TFT display,1236.0,731.0,15.5,2500
+THERM-PAD,Thermal interface pad,7644.0,3340.0,9.3,12000
+MCU-01,Motor controller,2195.0,743.0,10.5,3000
+BMS-01,Battery management system PCB,2397.0,961.0,12.6,3000
+CHARGER,Portable charger,2695.0,726.0,10.3,2500
+VCU-01,Vehicle control unit,3355.0,899.0,12.2,3000
+DISP-LCD,5-inch LCD display,1159.0,334.0,15.6,1200
+CELL-21700,Li-ion cell 21700,866200.0,177392.0,22.3,1000000

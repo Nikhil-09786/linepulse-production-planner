@@ -238,7 +238,33 @@ def build_mps(days, rng):
     return pd.DataFrame(rows)
 
 
-def generate(seed: int = C.RANDOM_SEED) -> dict:
+def policy_rop(policy: str, d_avg: dict, service_level: float = 0.95) -> dict:
+    """
+    Re-order points used by the simulated plant.
+    naive       : avg demand x catalogue lead time + NAIVE_SAFETY_DAYS of demand (ignores lead-time variability)
+    data_driven : avg demand x expected lead time + z * sqrt(LT * sd_d^2 + d^2 * sd_LT^2)
+                  (the formula the MRP page recommends; expected LT / sd_LT are what PO history shows)
+    """
+    from scipy.stats import norm
+    z = norm.ppf(service_level)
+    rop = {}
+    for p, (desc, uom, lt, lt_sd, oq, cost, sup) in C.PARTS.items():
+        d = d_avg[p]
+        if policy == "naive":
+            rop[p] = d * (lt + C.NAIVE_SAFETY_DAYS)
+        else:
+            lt_mean, sd_lt, sd_d = lt + 0.3, 0.35 * lt_sd + 0.5, 0.03 * d
+            rop[p] = d * lt_mean + z * math.sqrt(lt_mean * sd_d ** 2 + d ** 2 * sd_lt ** 2)
+    return rop
+
+
+def generate(seed: int = C.RANDOM_SEED, policy: str = "naive", service_level: float = 0.95) -> dict:
+    """
+    Simulate the plant. Every line-shift and every purchase order gets its own
+    random stream derived from the seed, so two runs with different re-order
+    policies see exactly the same breakdowns and supplier delays - only the
+    material decisions differ. That makes policy comparisons fair.
+    """
     rng = np.random.default_rng(seed)
     n_hist = C.BURN_IN_DAYS + C.SIM_DAYS
     start = sim_start()
@@ -251,7 +277,9 @@ def generate(seed: int = C.RANDOM_SEED) -> dict:
 
     purchased = list(C.PARTS)
     d_avg = avg_daily_part_demand()
-    rop_naive = {p: d_avg[p] * (C.PARTS[p][2] + C.NAIVE_SAFETY_DAYS) for p in purchased}
+    rop_naive = policy_rop(policy, d_avg, service_level)
+    line_ids = {ln: i for i, ln in enumerate(C.LINES)}
+    po_count = {p: 0 for p in purchased}
 
     stock = {p: d_avg[p] * (C.PARTS[p][2] + 3) for p in purchased}
     for pack in C.SUBASSEMBLIES:
@@ -330,7 +358,8 @@ def generate(seed: int = C.RANDOM_SEED) -> dict:
                 material_cap = int(math.floor(sum(plan.values()) * max(ratio, 0)))
 
                 srow, evs, sts, hrs, out_by_model, good = run_line_shift(
-                    ln, day, sh, plan, material_cap, limiting, dspm[ln], rng)
+                    ln, day, sh, plan, material_cap, limiting, dspm[ln],
+                    np.random.default_rng([seed, di, line_ids[ln], int(sh == "B")]))
 
                 # consume materials for every unit built (good + rejected)
                 for m, q in out_by_model.items():
@@ -354,9 +383,11 @@ def generate(seed: int = C.RANDOM_SEED) -> dict:
             on_order = sum(po["qty"] for po in open_pos if po["part"] == p)
             while stock[p] + on_order <= rop_naive[p]:
                 desc, uom, lt, lt_sd, oq, cost, sup = C.PARTS[p]
-                delay = max(-1, int(round(rng.normal(0.3, 0.35 * lt_sd))))   # supplier variability
-                if rng.random() < 0.01:
-                    delay += int(rng.integers(2, 6))         # occasional major supplier delay
+                prng = np.random.default_rng([seed, 7, purchased.index(p), po_count[p]])
+                po_count[p] += 1
+                delay = max(-1, int(round(prng.normal(0.3, 0.35 * lt_sd))))   # supplier variability
+                if prng.random() < 0.01:
+                    delay += int(prng.integers(2, 6))         # occasional major supplier delay
                 po = {"po_id": f"PO{po_id}", "part": p, "qty": oq, "supplier": sup,
                       "order_date": day, "order_idx": di, "promised_idx": di + lt,
                       "actual_idx": di + lt + delay, "received_date": pd.NaT}

@@ -19,6 +19,7 @@ from src import ml_models as ML
 from src import mrp as MRP
 from src import report as R
 from src import scheduler as S
+from src import whatif as W
 from src.simulate import generate
 
 st.set_page_config(page_title="LinePulse | Production Planner", page_icon="⚙️", layout="wide")
@@ -55,6 +56,11 @@ def mrp_run(seed: int, horizon: int, service: float):
     return MRP.run_mrp(load(seed), horizon, service)
 
 
+@st.cache_data(show_spinner="Re-simulating the plant under 4 policies x 5 seeds...")
+def whatif_runs():
+    return W.compare()
+
+
 def pct(x, digits=1):
     return "–" if x is None or pd.isna(x) else f"{x * 100:.{digits}f}%"
 
@@ -77,8 +83,9 @@ def clock(shift, minute):
 # --------------------------------------------------------------------------
 st.sidebar.markdown("## ⚙️ LinePulse")
 st.sidebar.caption("Shift planning & line analytics for an EV two-wheeler assembly plant")
-PAGES = ["Shift handover", "Plan vs actual", "Line balancing", "OEE & losses", "Materials & MRP",
-         "Predictive maintenance & forecast", "Shift scheduler", "Shift report", "Assumptions & formulas"]
+PAGES = ["Shift handover", "Plan vs actual", "Line balancing", "OEE & losses", "Capacity (CRP) & WIP",
+         "Materials & MRP", "Inventory policy what-if", "Predictive maintenance & forecast", "Shift scheduler",
+         "Shift report", "Assumptions & formulas"]
 page = st.sidebar.radio("Page", PAGES, label_visibility="collapsed")
 with st.sidebar.expander("Simulation settings"):
     seed = st.number_input("Random seed", 1, 9999, C.RANDOM_SEED, help="Change to simulate a different 90 days")
@@ -273,6 +280,32 @@ def page_balancing():
     else:
         st.info("Current layout is already optimal for this sequence.")
 
+    if spec.kind == "vehicle" and len(spec.models) > 1:
+        st.subheader("Mixed-model sequencing (heijunka)")
+        st.caption("VL2 builds two models with different work content. Running them in big batches makes the "
+                   "bottleneck fall behind during the slow model; a levelled sequence lets the faster model absorb it.")
+        c1, c2 = st.columns(2)
+        p_share = c1.slider("P-Series share of the shift", 0.1, 0.9, spec.mix.get("P-Series", 0.4), 0.05)
+        counts = {"P-Series": int(round(demand * p_share)), "F-Series": demand - int(round(demand * p_share))}
+        bn = cur.idxmax()
+        unit_time = {m: C.station_ct(line, m)[bn] for m in spec.models}
+        batch = LB.sequence_load(LB.batch_sequence(counts), unit_time, takt)
+        level_seq = LB.heijunka_sequence(counts)
+        level = LB.sequence_load(level_seq, unit_time, takt)
+        c2.markdown(f"**Levelled pattern (first 20):** `{' '.join(m[0] for m in level_seq[:20])}`")
+        c2.caption(f"Bottleneck station {bn[:4]}: P = {unit_time['P-Series']}s, F = {unit_time['F-Series']}s, takt = {takt:.0f}s")
+        k = st.columns(4)
+        k[0].metric("Max backlog - batches", f"{batch.backlog_s.max() / 60:.1f} min")
+        k[1].metric("Max backlog - levelled", f"{level.backlog_s.max() / 60:.1f} min")
+        k[2].metric("Buffer needed (batches)", f"{np.ceil(batch.backlog_s.max() / takt):.0f} units")
+        k[3].metric("Mix deviation (levelled)", f"{LB.max_deviation(level_seq, counts):.1f} units",
+                    f"vs {LB.max_deviation(LB.batch_sequence(counts), counts):.0f} in batches", delta_color="off", delta_arrow="off")
+        both = pd.concat([batch.assign(sequence="Batches (all P, then all F)"), level.assign(sequence="Levelled (heijunka)")])
+        fig = px.line(both, x="slot", y="backlog_s", color="sequence", title=f"Work backlog at {bn[:4]} along the shift",
+                      color_discrete_sequence=[BAD, GOOD], labels={"backlog_s": "seconds behind takt", "slot": "unit in sequence"})
+        st.plotly_chart(fig_style(fig, 320), width="stretch")
+        st.caption("Levelling also smooths battery-pack demand on BL1 and removes the P→F changeover.")
+
     with st.expander("Fewest stations that meet this takt"):
         try:
             g2 = LB.min_stations_for_takt(t["time_s"].values, takt)
@@ -341,6 +374,27 @@ def page_oee():
                  .background_gradient(subset=["breakdown_min"], cmap="Reds"),
                  hide_index=True, width="stretch")
     st.caption("MTBF = shifts between breakdowns · MTTR = average minutes to repair")
+
+    st.subheader("Yield")
+    ss_f = data["station_shift"][data["station_shift"]["line"].isin(lines)
+                                 & data["station_shift"]["date"].between(pd.Timestamp(rng[0]), pd.Timestamp(rng[1]))]
+    rty = M.rty_by_line(ss_f)
+    fpy = M.daily_fpy(f)
+    k = st.columns(len(rty) + 1)
+    for col, (_, r) in zip(k, rty.iterrows()):
+        col.metric(f"{r.line} rolled throughput yield", pct(r.rty, 2))
+    k[-1].metric("First-pass yield (all)", pct(f["good_units"].sum() / f["actual_units"].sum(), 2))
+    c1, c2 = st.columns(2)
+    yt = M.yield_table(ss_f)
+    worst = yt.assign(label=yt["line"] + " " + yt["station"]).nsmallest(8, "station_yield")
+    fig = px.bar(worst, x="station_yield", y="label", orientation="h", title="Lowest-yield stations (where rejects are caught)",
+                 color_discrete_sequence=[WARN], labels={"label": "", "station_yield": "station yield"})
+    fig.update_xaxes(tickformat=".1%", range=[worst["station_yield"].min() - 0.002, 1])
+    fig.update_yaxes(categoryorder="total descending")
+    c1.plotly_chart(fig_style(fig, 340), width="stretch")
+    fig = px.line(fpy, x="date", y="fpy", color="line", color_discrete_map=LINE_COLORS, title="Daily first-pass yield")
+    fig.update_yaxes(tickformat=".1%")
+    c2.plotly_chart(fig_style(fig, 340), width="stretch")
 
 
 def page_mrp():
@@ -428,6 +482,105 @@ def page_mrp():
                                        units_lost=("units_lost", "sum")).sort_values("units_lost", ascending=False)
             st.dataframe(g.style.format({"units_lost": "{:,.0f}"}), width="stretch")
             st.caption(f"≈ {g.units_lost.sum():,.0f} scooters/packs lost to stock-outs in {SL['date'].nunique()} days")
+
+
+def page_crp():
+    st.title("Capacity requirements planning (CRP) & WIP")
+    st.caption("Is the Master Production Schedule loadable? Load = planned qty × bottleneck cycle time; "
+               "capacity = 2 shifts × 450 min × expected availability.")
+    hist = M.aggregate_oee(SL[SL["date"] > TODAY - pd.Timedelta(days=30)], "line").set_index("line")
+    cols = st.columns(3)
+    av = {ln: col.slider(f"{ln} expected availability", 0.6, 1.0, float(round(hist.loc[ln, "availability"], 2)), 0.01,
+                         key=f"crp_{ln}") for col, ln in zip(cols, C.LINES)}
+    ct = {}
+    for ln, spec in C.LINES.items():
+        for m in spec.models:
+            ct[(ln, m)] = max(C.station_ct(ln, m).values()) * 1.02
+    load = M.crp(data["mps"], TODAY, ct, av)
+    over = load[load["load_pct"] > 1]
+    k = st.columns(4)
+    k[0].metric("Days × lines overloaded", f"{len(over)} / {len(load)}")
+    k[1].metric("Overload minutes", f"{over['overload_min'].sum():,.0f}")
+    k[2].metric("Units at risk", f"{over['units_at_risk'].sum():,.0f}")
+    k[3].metric("Peak load", pct(load["load_pct"].max(), 0))
+    fig = px.bar(load, x="date", y="load_pct", color="line", barmode="group", color_discrete_map=LINE_COLORS,
+                 title="Load as % of available capacity, next working days")
+    fig.add_hline(y=1, line_color=BAD, line_dash="dash", annotation_text="100% capacity")
+    fig.update_yaxes(tickformat=".0%")
+    fig.update_xaxes(tickformat="%a %d %b")
+    st.plotly_chart(fig_style(fig, 380), width="stretch")
+    if len(over):
+        by_line = over.groupby("line").size()
+        worst = over.loc[over["overload_min"].idxmax()]
+        st.warning(f"Overloaded: " + ", ".join(f"**{l}** on {n} day(s)" for l, n in by_line.items())
+                   + f". Worst: {worst.line} on {worst.date:%a %d %b} (+{worst.overload_min:.0f} min, ≈{worst.units_at_risk:.0f} units). "
+                   "Options: rebalance the bottleneck, plan overtime, shift mix to the other line, or move volume to an under-loaded day.")
+    else:
+        st.success("The MPS fits within expected capacity on every line and day.")
+    with st.expander("Load table"):
+        st.dataframe(load.style.format({"load_min": "{:,.0f}", "capacity_min": "{:,.0f}", "load_pct": "{:.0%}",
+                                        "overload_min": "{:,.0f}", "units_at_risk": "{:,.0f}", "date": "{:%a %d %b}"}),
+                     hide_index=True, width="stretch")
+
+    st.subheader("Work-in-progress (Little's Law: WIP = throughput × flow time)")
+    rows = []
+    recent = SL[SL["date"] > TODAY - pd.Timedelta(days=14)]
+    for ln in C.LINES:
+        r = recent[recent["line"] == ln]
+        thr = r["actual_units"].sum() / (r["planned_prod_min"].sum() / 60)
+        pace = r["actual_pace_s"].mean()
+        n = len(C.station_list(ln))
+        rows.append({"line": ln, "on_line_wip_units": n, "throughput_per_hr": thr,
+                     "ideal_flow_time_min": n * pace / 60,
+                     "effective_flow_time_min": n / thr * 60})       # Little's Law: flow time = WIP / throughput
+    wip = pd.DataFrame(rows)
+    st.dataframe(wip.style.format({"throughput_per_hr": "{:.1f}", "ideal_flow_time_min": "{:.0f}",
+                                   "effective_flow_time_min": "{:.0f}"}), hide_index=True, width="stretch")
+    st.caption("A paced line holds one unit per station. Little's Law turns that WIP and the real throughput (last 14 days, "
+               "including stoppages) into the effective time a unit spends on the line; the gap to the ideal flow time is "
+               "time lost to stoppages.")
+    inv = data["inventory_daily"]
+    packs = inv[inv["part"].isin(C.SUBASSEMBLIES)].pivot_table(index="date", columns="part", values="closing")
+    fig = px.line(packs.reset_index().melt("date", value_name="packs"), x="date", y="packs", color="part",
+                  title="Battery-pack buffer between BL1 and the vehicle lines (end-of-day WIP)")
+    st.plotly_chart(fig_style(fig, 300), width="stretch")
+    st.caption("A pack buffer that is too small turns any BL1 stoppage into a vehicle-line stoppage; too large ties up cash "
+               "(a pack is the most expensive item in the scooter).")
+
+
+def page_whatif():
+    st.title("Inventory policy what-if")
+    st.caption("Re-runs the whole 90-day plant simulation under different re-order policies. Each policy faces exactly the same "
+               "breakdowns and supplier delays (5 random seeds), so the difference is caused by the policy alone.")
+    runs = whatif_runs()
+    summ = W.summarise(runs)
+    c1, c2 = st.columns(2)
+    margin = c1.number_input("Contribution margin per scooter (₹)", 5000, 100000, 20000, 1000)
+    hold = c2.slider("Inventory holding cost (% per year)", 8, 25, 15)
+    days = SL["date"].nunique() * 7 / 6
+    summ["extra_margin_cr"] = summ["extra_scooters_vs_naive"] * margin / 1e7
+    summ["extra_holding_cost_cr"] = summ["extra_inventory_cr_vs_naive"] * hold / 100 * days / 365
+    summ["net_benefit_cr"] = summ["extra_margin_cr"] - summ["extra_holding_cost_cr"]
+    fig = go.Figure()
+    fig.add_bar(x=summ["policy"], y=summ["units_lost"], name="Units lost to stock-outs", marker_color=BAD)
+    fig.add_scatter(x=summ["policy"], y=summ["avg_inventory_cr"], name="Avg inventory (₹ cr)", yaxis="y2",
+                    mode="lines+markers", line=dict(color=INK, width=3))
+    fig.update_layout(title="Stock-out losses vs inventory held (average of 5 runs)",
+                      yaxis=dict(title="units lost / 90 days"), yaxis2=dict(title="₹ crore", overlaying="y", side="right"))
+    st.plotly_chart(fig_style(fig, 380), width="stretch")
+    st.dataframe(summ[["policy", "stockout_shifts", "units_lost", "vehicle_attainment", "avg_inventory_cr",
+                       "extra_scooters_vs_naive", "extra_margin_cr", "extra_holding_cost_cr", "net_benefit_cr"]]
+                 .style.format({"stockout_shifts": "{:.1f}", "units_lost": "{:,.0f}", "vehicle_attainment": "{:.1%}",
+                                "avg_inventory_cr": "{:.1f}", "extra_scooters_vs_naive": "{:+,.0f}", "extra_margin_cr": "{:+.2f}",
+                                "extra_holding_cost_cr": "{:+.2f}", "net_benefit_cr": "{:+.2f}"}),
+                 hide_index=True, width="stretch")
+    best = summ.loc[summ["net_benefit_cr"].idxmax()]
+    st.success(f"At ₹{margin:,} margin and {hold}% holding cost, **{best.policy}** gives the best net result: "
+               f"{best.extra_scooters_vs_naive:+,.0f} scooters in 90 days for {best.extra_inventory_cr_vs_naive:+.1f} cr of extra inventory.")
+    st.info("Losses that remain even at 99% come from rare multi-day supplier disruptions. Safety stock is sized for normal "
+            "variability; disruptions need expediting, a second source, or a strategic buffer on critical parts.")
+    with st.expander("Per-seed results"):
+        st.dataframe(runs, hide_index=True, width="stretch")
 
 
 def page_ml():
@@ -611,5 +764,6 @@ VL1 builds P-Series only; VL2 is mixed-model (P + F). BL1 builds BP-P and BP-F p
 
 
 {"Shift handover": page_handover, "Plan vs actual": page_plan_vs_actual, "Line balancing": page_balancing,
- "OEE & losses": page_oee, "Materials & MRP": page_mrp, "Predictive maintenance & forecast": page_ml,
+ "OEE & losses": page_oee, "Capacity (CRP) & WIP": page_crp, "Materials & MRP": page_mrp,
+ "Inventory policy what-if": page_whatif, "Predictive maintenance & forecast": page_ml,
  "Shift scheduler": page_scheduler, "Shift report": page_report, "Assumptions & formulas": page_about}[page]()

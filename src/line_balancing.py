@@ -91,3 +91,48 @@ def moved_tasks(t: pd.DataFrame, groups) -> pd.DataFrame:
                 rows.append({"task": t.loc[i, "task"], "time_s": t.loc[i, "time_s"],
                              "from": t.loc[i, "station"], "to": target})
     return pd.DataFrame(rows)
+
+
+# --------------------------------------------------------------------------
+# Mixed-model sequencing (heijunka)
+# --------------------------------------------------------------------------
+def heijunka_sequence(counts: dict) -> list[str]:
+    """
+    Goal-chasing sequencing: at each slot pick the model whose cumulative
+    count is furthest *behind* its ideal share, so the mix stays level
+    across the shift (e.g. F P F F P F P F ...).
+    """
+    total = sum(counts.values())
+    done = {m: 0 for m in counts}
+    seq = []
+    for k in range(1, total + 1):
+        m = max(counts, key=lambda x: (k * counts[x] / total - done[x], counts[x]) if done[x] < counts[x] else (-1e9, 0))
+        done[m] += 1
+        seq.append(m)
+    return seq
+
+
+def batch_sequence(counts: dict) -> list[str]:
+    return [m for m, q in counts.items() for _ in range(q)]
+
+
+def sequence_load(seq: list[str], unit_time: dict, takt_s: float) -> pd.DataFrame:
+    """
+    Cumulative work at the bottleneck vs takt along the sequence.
+    'backlog_s' > 0 means the station is running behind the line rhythm and
+    needs a buffer / overtime to catch up.
+    """
+    rows, backlog = [], 0.0
+    for i, m in enumerate(seq, start=1):
+        backlog = max(0.0, backlog + unit_time[m] - takt_s)
+        rows.append({"slot": i, "model": m, "time_s": unit_time[m], "backlog_s": backlog})
+    return pd.DataFrame(rows)
+
+
+def max_deviation(seq: list[str], counts: dict) -> float:
+    """Largest gap between actual and ideal cumulative count of any model (0 = perfectly level)."""
+    total, done, worst = sum(counts.values()), {m: 0 for m in counts}, 0.0
+    for k, m in enumerate(seq, start=1):
+        done[m] += 1
+        worst = max(worst, max(abs(done[x] - k * counts[x] / total) for x in counts))
+    return worst

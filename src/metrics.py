@@ -135,3 +135,57 @@ def hourly_plan_vs_actual(hourly: pd.DataFrame) -> pd.DataFrame:
     h["actual_cum"] = h["actual_units"].cumsum()
     h["gap_cum"] = h["actual_cum"] - h["plan_cum"]
     return h
+
+
+# --------------------------------------------------------------------------
+# Yield
+# --------------------------------------------------------------------------
+def yield_table(station_shift: pd.DataFrame) -> pd.DataFrame:
+    """
+    Station yield = 1 - rejects / units processed.
+    Rolled throughput yield (RTY) = product of station yields along the line
+    = probability a unit passes every station first time.
+    """
+    g = station_shift.groupby(["line", "station", "station_no"]).agg(
+        units=("units", "sum"), rejects=("rejects", "sum")).reset_index()
+    g["station_yield"] = 1 - g["rejects"] / g["units"].where(g["units"] > 0)
+    return g.sort_values(["line", "station_no"])
+
+
+def rty_by_line(station_shift: pd.DataFrame) -> pd.DataFrame:
+    y = yield_table(station_shift)
+    return y.groupby("line")["station_yield"].prod().rename("rty").reset_index()
+
+
+def daily_fpy(shift_log: pd.DataFrame) -> pd.DataFrame:
+    g = shift_log.groupby(["date", "line"])[["good_units", "actual_units"]].sum().reset_index()
+    g["fpy"] = g["good_units"] / g["actual_units"].where(g["actual_units"] > 0)
+    return g
+
+
+# --------------------------------------------------------------------------
+# Capacity requirements planning (CRP) and WIP
+# --------------------------------------------------------------------------
+def crp(mps: pd.DataFrame, today, ct_by_line_model: dict, availability: dict,
+        shifts_per_day: int = 2, planned_min: float = 450) -> pd.DataFrame:
+    """
+    Load vs capacity per line per future day.
+    Load (min)     = sum over models of planned qty x bottleneck cycle time
+    Capacity (min) = shifts x planned production minutes x expected availability
+    """
+    m = mps.copy()
+    m["date"] = pd.to_datetime(m["date"])
+    fut = m[m["date"] > pd.Timestamp(today)]
+    fut = fut.assign(load_min=[q * ct_by_line_model[(l, mo)] / 60 for l, mo, q in zip(fut["line"], fut["model"], fut["qty"])])
+    g = fut.groupby(["date", "line"]).agg(load_min=("load_min", "sum"), qty=("qty", "sum")).reset_index()
+    g["capacity_min"] = g["line"].map(lambda l: shifts_per_day * planned_min * availability[l])
+    g["load_pct"] = g["load_min"] / g["capacity_min"]
+    g["overload_min"] = (g["load_min"] - g["capacity_min"]).clip(lower=0)
+    g["units_at_risk"] = g["overload_min"] * 60 / g.apply(
+        lambda r: r["load_min"] * 60 / r["qty"] if r["qty"] else 1, axis=1)
+    return g
+
+
+def littles_law_wip(throughput_per_hour: float, flow_time_min: float) -> float:
+    """WIP = throughput x flow time (Little's Law)."""
+    return throughput_per_hour * flow_time_min / 60
